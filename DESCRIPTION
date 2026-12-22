@@ -1,0 +1,22 @@
+Package: sightlines
+Title: Visibility Analysis on Terrain Rasters
+Version: 0.1.0
+Authors@R: person("Gianmarco", "Alberti", email = "gianmarcoalberti@gmail.com", role = c("aut", "cre"))
+Description: Computes viewsheds (the areas visible from given points) from Digital Terrain Models (DTMs) with a native line-of-sight engine, offering the exact and the fast algorithms that Franklin and Ray (1994) <https://wrfranklin.org/p/84-edinburgh-sdh94-higher-not-better.pdf> call R3 and R2, with correction for Earth curvature and atmospheric refraction. It provides visibility analyses used in landscape archaeology and landscape studies: continuous outputs (angle relative to the local horizon, and offset needed to be visible); cumulative viewsheds with Monte Carlo significance testing after Wheatley (1995) <doi:10.1201/9780367810467-13>; fuzzy viewsheds expressing the decay of visual clarity with distance after Fisher (1994, ISBN:9780748401413) and Ogburn (2006) <doi:10.1016/j.jas.2005.08.005>; probable viewsheds expressing uncertainty due to DTM error after Fisher (1995) <doi:10.1068/b220527>; visibility from and of routes; and directed intervisibility networks. The package follows a compute-once design: a visibility surface is built once and reused by every analysis function, and plotting is decoupled from computation through 'ggplot2' methods. Results of the 'movecost' package (least-cost paths, networks, cost boundaries) can be used directly as inputs.
+Depends: R (>= 4.1.0)
+Imports: Rcpp (>= 1.0.7), terra (>= 1.7-0), sf (>= 1.0-9), igraph (>=
+        1.4.0), ggplot2 (>= 3.4.0), rlang, stats, grDevices, utils
+LinkingTo: Rcpp
+Suggests: movecost (>= 3.0.0), sp, raster, testthat (>= 3.0.0), knitr,
+        rmarkdown
+License: GPL (>= 2)
+Encoding: UTF-8
+VignetteBuilder: knitr
+Config/testthat/edition: 3
+Config/roxygen2/version: 8.0.0
+NeedsCompilation: yes
+Packaged: 2026-11-27 08:24:46 UTC; gianmarcoalberti
+Author: Gianmarco Alberti [aut, cre]
+Maintainer: Gianmarco Alberti <gianmarcoalberti@gmail.com>
+Repository: CRAN
+Date/Publication: 2026-12-22 08:50:02 UTC

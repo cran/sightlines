@@ -1,0 +1,830 @@
+---
+title: "Visibility analysis with sightlines"
+output:
+  rmarkdown::html_vignette:
+    toc: true
+    toc_depth: 2
+vignette: >
+  %\VignetteIndexEntry{Visibility analysis with sightlines}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r setup, include = FALSE}
+knitr::opts_chunk$set(collapse = TRUE, comment = "#>", fig.width = 6.5,
+                      fig.height = 5, dpi = 72, out.width = "90%")
+options(sightlines.edge_warning = FALSE)
+has_mc <- requireNamespace("movecost", quietly = TRUE) &&
+  utils::packageVersion("movecost") >= "3.0.0"
+```
+
+```{r}
+library(sightlines)
+```
+
+# Introduction
+
+Visibility matters wherever people look at, or are seen from, the landscape:
+the placement of watch posts, monuments and settlements, the experience of
+moving along a route, the visual impact of a new building. GIS-based
+visibility analysis turns the question "what can be seen from here?" into a
+calculation on a Digital Terrain Model (DTM), a grid in which every cell holds
+an elevation.
+
+This vignette explains, for each tool in the package, **why** one would use
+it, **how** it works (in plain terms), **how to read** the results, and **what
+can go wrong**. The examples use two sample datasets shared with the movecost
+package: a small DTM of a volcano (Maungawhau/Mt Eden, Auckland; about 10 m
+cells) and a DTM of Malta (40 m cells, sea as NoData) with 49 springs.
+
+| Question | Function |
+|---|---|
+| Is this one target visible from this observer, and why? | `sl_profile()` |
+| What can be seen from here, and how clearly? | `sl_viewshed()` |
+| Which places are seen from many observers? | `sl_cumulative()` |
+| Are these places more visible than chance would predict? | `sl_test()` |
+| How *clearly* is each place seen, given distance? | `sl_fuzzy()` |
+| What does a traveller see, and where is the traveller seen from? | `sl_path()` |
+| Which sites can see one another? | `sl_network()` |
+| How much should I trust a viewshed, given DTM error? | `sl_probable()` |
+| Observer or random locations inside an area | `sl_points_in()` |
+
+Three of these tools are easily confused, because they all go beyond the
+yes/no viewshed. They answer different questions:
+
+* a **cumulative** viewshed counts *how many* observers see each place;
+* a **fuzzy** viewshed measures *how clearly* each place is seen, since
+  clarity fades with distance;
+* a **probable** viewshed measures *how certain* we can be that each place is
+  visible at all, given errors in the DTM.
+
+The names "fuzzy" and "probable" follow Fisher (1994), who first drew this
+distinction.
+
+# 1. Before starting: the visibility surface
+
+## Rationale
+
+Every analysis rests on the same ingredients: the terrain, how tall the
+observer is, how tall the thing being looked at is, how far to look, and
+whether to account for the curvature of the Earth. sightlines collects these in
+a *visibility surface*, built once and reused by every function (each of which
+can still override any setting). This "compute once, analyse many times"
+design mirrors movecost, and keeps analyses consistent.
+
+## Settings, and why each one matters
+
+* **`obs_h`, observer height** (default 1.6 m, the eye level of a standing
+  adult). A rider, a person on a tower or on a rooftop sees much further.
+* **`tgt_h`, target height** (default 0 m, the ground itself). Use the height
+  of what is being looked for: 1.6 m to see a person, 5 m for a hut, 20 m for
+  a smoke column.
+* **`max_dist`, maximum distance**. The human eye does not resolve small
+  objects at 30 km, however clear the line of sight. A realistic limit also
+  saves computing time.
+* **`curvature` and `refraction`**. Over long distances the Earth curves away
+  from the observer, while the atmosphere bends light slightly downwards, so
+  that distant terrain appears lower than its true elevation:
+
+```{r}
+# apparent drop of distant terrain (m), with refraction coefficient k = 0.13
+d <- c(1, 2, 5, 10, 20, 50) * 1000
+data.frame(distance_km = d / 1000,
+           drop_m = round((1 - 0.13) * d^2 / (2 * 6371008.8), 2))
+```
+
+The correction is negligible for a site catchment of a couple of kilometres,
+but essential beyond about 10 km.
+
+## The DTM itself
+
+A DTM is a model, not the terrain. Three points deserve attention:
+
+1. **Bare earth versus surface**. A DTM describes the bare ground; a Digital
+   Surface Model (DSM) includes trees and buildings. Past landscapes are
+   usually studied on a DTM, which assumes that vegetation did not block the
+   view, an assumption to state explicitly.
+2. **Resolution**. A 40 m DTM smooths away walls, terraces and small ridges
+   that may hide a person at close range.
+3. **Projection**. Distances must be in metres: a DTM in longitude and
+   latitude is rejected (project it with `terra::project()`).
+
+## Data formats
+
+Data prepared elsewhere can be used directly (see `?sightlines-inputs` for
+the full list):
+
+| Input | Accepted |
+|---|---|
+| Terrain | a `SpatRaster`, a `raster` object, or any raster file (GeoTIFF, ASCII grid, ...) |
+| Locations | any vector file (Shapefile, GeoPackage, GeoJSON, KML, ...), a CSV of coordinates, `sf`, `SpatVector` or `sp` objects, a data frame or matrix, `c(x, y)` |
+| Routes | vector files (including GPX tracks), `sf`, `SpatVector` or `sp` lines, movecost paths |
+| Areas | polygon files or objects, raster masks (files or objects), movecost boundaries |
+
+Files and objects in another coordinate reference system are reprojected to
+that of the DTM; a CSV with `lon`/`lat` columns is read as WGS84 and
+reprojected. For example, `sl_viewshed(surf, "~/data/sites.shp")` works as it
+is.
+
+```{r}
+surf <- sl_surface(sl_volc(), obs_h = 1.6, tgt_h = 0)
+surf
+plot(surf)
+```
+
+The base map of every plot is a *slopeshade*: greyscale slope, with flat areas
+white and steep areas black.
+
+# 2. One sightline: how visibility is decided
+
+## Rationale
+
+Every visibility analysis, however large, is built from a single operation:
+deciding whether one target is visible from one observer. Understanding this
+operation explains every other result in the package, including why different
+programs can disagree.
+
+## Mechanics
+
+Imagine a taut string from the observer's eye to the target. The target is
+visible if no terrain rises above the string. The computer does this in four
+steps:
+
+1. it walks along the straight line from observer to target, in small steps
+   (half a cell by default), reading the terrain elevation at each step;
+2. at each step it computes the *gradient* (rise over run) from the eye to the
+   ground, that is, how steeply one would have to look up or down to see that
+   point;
+3. the steepest of these gradients defines the **horizon ray**: the highest
+   direction in which the terrain blocks the view;
+4. the target is visible if the gradient from the eye to the target is at
+   least as steep as the horizon ray.
+
+`sl_profile()` draws this for one pair of locations:
+
+```{r, fig.height = 3.6}
+obs <- c(2667620, 6479150)
+pr1 <- sl_profile(surf, obs, target = c(2667410, 6479402))
+pr2 <- sl_profile(surf, obs, target = c(2667538, 6479540))
+plot(pr1)
+plot(pr2)
+```
+
+In the first profile the line of sight (green) passes just above a small
+shoulder of the slope (black dot): the target is visible, by a margin of only
+`r sprintf("%.2f", pr1$angle)` degrees. In the second, a ridge about
+`r round(pr2$horizon$distance, -1)` m from the observer defines the horizon ray
+(dashed); the target (red) lies far below it, and would need to be about
+`r round(pr2$offset)` m taller (blue segment) to be seen.
+
+## Reading the numbers
+
+* **angle**: the difference, in degrees, between the direction of the target
+  and the horizon ray. Positive means visible, negative hidden; the size says
+  by how much. A target at +0.1 degrees is "just visible", one at +10 degrees
+  is in plain view.
+* **offset**: the height a hidden target would need to gain to become visible
+  (0 for visible targets).
+
+# 3. Viewsheds
+
+## Rationale
+
+A viewshed repeats the sightline test for every cell of the DTM, giving the
+map of what can be seen from an observer (or, equally, of the places from
+which the observer can be seen, if the heights are swapped). It is the basic
+tool for questions such as "what did this hillfort overlook?" or "would this
+wind turbine be visible from the village?".
+
+## Mechanics
+
+`sl_viewshed()` runs one sightline from the observer to the centre of every
+cell within `max_dist`. Three layers are returned, all derived from the same
+sightlines and therefore always consistent:
+
+* `visible`: 1 if visible, 0 if hidden (the classic binary viewshed);
+* `angle`: how clearly each cell is seen, or how deeply it is hidden;
+* `offset`: how much a hidden cell would need to rise to be seen.
+
+```{r}
+vs <- sl_viewshed(surf, obs)
+vs$summary
+plot(vs)
+```
+
+## Reading the continuous layers
+
+A binary viewshed treats a cell glimpsed at the very edge of a ridge exactly
+like one in full view. The `angle` layer removes that ambiguity:
+
+```{r}
+plot(vs, layer = "angle")
+```
+
+Red areas lie clearly above the horizon ray; pale areas lie close to it,
+where a small change in heights or a small DTM error would switch the result;
+blue areas are hidden. The angle is a measure proposed in this package, in the
+spirit of Fisher's (1996) local offset (which expresses the same idea as a
+vertical distance). It is not independent of distance: on flat or evenly
+sloping ground the horizon ray is set by the nearby ground, so the angle
+shrinks steadily with distance. Compare it between places at similar distances,
+or use it to separate clear views from marginal ones.
+
+The `offset` layer answers design questions directly: how tall would a tower,
+a beacon or a smoke column need to be, at each place, to be seen from the
+observer?
+
+```{r}
+plot(vs, layer = "offset")
+```
+
+## Pitfalls
+
+* **Edge effects**: if the analysis window reaches the edge of the DTM where
+  the terrain continues, visibility beyond the edge is unknown. sightlines
+  reports this (once per session for each DTM).
+* **Observer position on steep ground**: the ground elevation of an observer
+  is interpolated at its exact coordinates, consistently with the terrain
+  along the sightlines. On steep ground, however, moving the observer by a
+  few metres moves its eye up or down the slope, and may change the result;
+  check with nearby locations if the conclusion depends on it.
+
+# 4. Engines, and why programs disagree
+
+## Rationale
+
+Viewsheds computed by different programs from the same DTM rarely coincide
+exactly (Fisher 1993). Knowing why is part of using them responsibly.
+
+## Mechanics
+
+sightlines offers three engines:
+
+* **`"r3"`** (default): one exact sightline to every cell, as described in
+  section 2. Accurate, but the work grows quickly with the number of cells.
+* **`"r2"`**: sightlines are cast only to the cells on the edge of the
+  analysis window; every cell crossed along the way is judged from the
+  sightline passing closest to its centre (Franklin and Ray 1994). The work is
+  roughly proportional to the number of cells, so it is much faster.
+* **`"terra"`**: calls `terra::viewshed()`, a different implementation, as an
+  independent check (binary output only).
+
+```{r, echo = FALSE, fig.height = 3.5}
+# illustrative diagram: sightlines used by the r3 and r2 engines on a 13 x 13 grid
+n <- 13; ctr <- (n + 1) / 2
+cells <- expand.grid(x = 1:n, y = 1:n)
+per <- cells[cells$x %in% c(1, n) | cells$y %in% c(1, n), ]
+mk <- function(tg, lab) data.frame(x = ctr, y = ctr, xend = tg$x, yend = tg$y, engine = lab)
+rays <- rbind(mk(cells[!(cells$x == ctr & cells$y == ctr), ], "r3: a sightline to every cell"),
+              mk(per, "r2: sightlines to the edge cells only"))
+ggplot2::ggplot() +
+  ggplot2::geom_tile(data = cells, ggplot2::aes(x = x, y = y), fill = "white",
+                     colour = "grey80") +
+  ggplot2::geom_segment(data = rays, ggplot2::aes(x = x, y = y, xend = xend, yend = yend),
+                        colour = "#B2182B", linewidth = 0.25) +
+  ggplot2::annotate("point", x = ctr, y = ctr, shape = 24, fill = "yellow", size = 3) +
+  ggplot2::facet_wrap(~ factor(engine, levels = unique(rays$engine))) + ggplot2::coord_equal() +
+  ggplot2::theme_void()
+```
+
+Beyond the engine, implementations differ in how they treat the terrain
+*between* cell centres. sightlines treats it as a continuous surface
+(bilinear interpolation between neighbouring cell centres); other programs
+treat each cell as a flat block. A target cannot hide itself: terrain within
+half a cell of the target is ignored.
+
+```{r}
+o <- c(2667500, 6478900)
+v3 <- terra::values(sl_viewshed(surf, o, output = "binary")$visible)[, 1]
+v2 <- terra::values(sl_viewshed(surf, o, output = "binary", algorithm = "r2")$visible)[, 1]
+vt <- terra::values(sl_viewshed(surf, o, algorithm = "terra")$visible)[, 1]
+ok <- !is.na(v3) & !is.na(vt)
+c(r3_vs_r2 = mean(v3[ok] == v2[ok]), r3_vs_terra = mean(v3[ok] == vt[ok]))
+```
+
+Agreement between `r3` and `r2` is typically above 99%. In our checks, the
+disagreements with `terra` lay mostly on convex slopes seen from above, where
+a "blocky" terrain obstructs more than a continuous one. Neither is right in an
+absolute sense: the way the terrain is interpolated is a modelling assumption.
+
+## Practical advice
+
+Use `r3` for single viewsheds and profiles; use `r2` when hundreds of
+viewsheds are needed (cumulative viewsheds, routes, simulations). On the
+Malta DTM (310,000 cells, about 156,000 of them on land), one unlimited viewshed takes about 1.5 seconds with
+`r3` and about 0.1 seconds with `r2`. Always report the engine and settings.
+
+# 5. Cumulative viewsheds
+
+## Rationale
+
+Many questions concern not one observer but many: which parts of a landscape
+were overlooked by most settlements? Which places could be seen from much of a
+route? A **cumulative viewshed** (Wheatley 1995) answers by stacking the
+viewsheds of many observers.
+
+## Mechanics
+
+1. compute the binary viewshed of every observer;
+2. add them up, cell by cell.
+
+The result (`count`) is the number of observers that see each cell;
+`proportion` divides it by the number of observers. Every sightline counts as
+1, whether it is 100 m or 5 km long (distance is the business of fuzzy
+viewsheds, section 7). Here, the observers are the 49 springs of Malta, looking
+up to 5 km:
+
+```{r}
+malta <- sl_surface(sl_malta_dtm(), max_dist = 5000, algorithm = "r2")
+springs <- sl_springs()
+cv <- sl_cumulative(malta, springs)
+cv
+plot(cv)
+```
+
+## Pitfalls
+
+* A high count in one area may simply mean that many observers are clustered
+  nearby; compare the map with the distribution of observers.
+* An observer always sees its own cell, so each cell holding a spring has its
+  count raised by the number of springs in that cell (usually 1). The map
+  shows this; the test in the next section removes it.
+
+# 6. Testing a cumulative viewshed
+
+## Rationale
+
+Suppose the springs look more intervisible than expected. Are springs seen by
+more of the (other) springs than random places on Malta are? A **Monte Carlo
+test** answers by comparison with chance. Note what is held fixed: the
+viewsheds are those of the real springs, and random places are only scored
+against them. The test does not ask whether 49 random places would see one
+another as much as the springs do (that would require recomputing a
+cumulative viewshed for every simulation); it follows the logic of Wheatley's
+(1995) original test.
+
+## Mechanics
+
+1. Compute a statistic for the real locations: the mean cumulative value at
+   the springs, that is, how many *other* springs see each spring on average.
+   Each spring trivially sees its own cell; this self-visibility is removed.
+2. Draw a set of 49 random locations from a *background* area, and compute the
+   same statistic. Repeat `nsim` times (for instance 199 or 999). Cells
+   holding springs are left out of the background, so random locations are
+   never credited with self-visibility either.
+3. The random values show what to expect by chance. The p-value is the share
+   of random sets that do at least as well as the real locations, counting
+   the real set itself: p = (1 + number of random values at least as large as
+   the observed one) / (nsim + 1).
+
+```{r}
+set.seed(123)
+tst <- sl_test(cv, nsim = 199)
+tst
+plot(tst)
+```
+
+## Reading the result
+
+The grey histogram is what chance produces; the red line is the observed
+value; the dashed line is the value beyond which only 5% of random sets fall.
+`r sprintf("Here the springs are seen, on average, by %.2f other springs, against %.2f for random sets (a ratio of %.2f), with p = %.3f.", tst$statistic, mean(tst$null), tst$ratio, tst$p.value)`
+`r if (tst$p.value > 0.05) "The observed value does not pass the 5% line: the evidence of greater intervisibility is weak." else "The observed value passes the 5% line: the springs are more intervisible than random locations."`
+
+## How this differs from Wheatley's original test
+
+Wheatley (1995) compared the values at the sites with the distribution over the
+whole study area using a one-sample Kolmogorov-Smirnov test. sightlines uses a
+Monte Carlo comparison instead, for two reasons. First, cumulative values are
+counts with many tied values, which breaks an assumption of the
+Kolmogorov-Smirnov test (a continuous distribution). Second, simulation makes
+the null hypothesis explicit (random sets of the same size, from a stated
+background), which allows the background to be chosen to suit the question,
+as shown next.
+
+## The background defines the question
+
+Random locations "anywhere on Malta" include hilltops, which see and are seen
+far more than valley floors. If springs occur at particular elevations, a fair
+comparison draws random locations from the same elevation range:
+
+```{r}
+dtm <- sl_malta_dtm()
+el <- terra::extract(dtm, springs)[, 2]
+same_range <- (dtm >= min(el)) & (dtm <= max(el))
+set.seed(123)
+sl_test(cv, nsim = 199, background = same_range)
+```
+
+Here the springs span most of the island's elevation range, so the background
+shrinks only slightly and the result hardly changes. With sites confined to,
+say, low ground near the coast, the difference can be large. Changing the
+background changes the null hypothesis, and potentially the conclusion. The
+background can be a raster mask, polygons, or a movecost cost boundary (for
+instance, "land within one hour's walk of the settlement").
+
+## Caveats
+
+Cumulative viewshed values are spatially autocorrelated (neighbouring cells
+have similar values), and site locations depend on many factors that also
+shape visibility. A significant result shows that the targets differ from the
+background; it does not show that visibility was the reason for their
+placement (Lake and Woodman 2003).
+
+# 7. Fuzzy viewsheds: clarity fades with distance
+
+## Rationale
+
+A binary viewshed treats a hut seen at 200 m exactly like one seen at 8 km,
+although the second may be a barely visible speck. Fisher (1994) proposed the
+**fuzzy viewshed**: instead of visible or hidden, each cell receives a degree
+of visual *clarity* between 0 and 1. Hidden cells have clarity 0; visible cells
+have clarity 1 near the observer, fading with distance.
+
+## Mechanics
+
+1. Compute the ordinary viewshed.
+2. For every visible cell, convert its distance from the observer into a
+   clarity value with a *decay function*.
+
+All the decay functions in sightlines share two parameters with a simple
+meaning:
+
+* `b1`: the distance up to which clarity is full (1);
+* `b2`: the further distance at which clarity has dropped to one half.
+
+So with `b1 = 500` and `b2 = 1000`, a cell seen at 400 m has clarity 1, one seen
+at 1,500 m has clarity 0.5. These values can be set by hand, or derived from
+the size of the object looked at, following Ogburn (2006), as shown below.
+
+```{r, echo = FALSE, fig.height = 3.2}
+# the three decay functions offered by sl_fuzzy(), with b1 = 500 and b2 = 1000
+dd <- seq(0, 5000, by = 25)
+u <- pmax(dd - 500, 0) / 1000
+dec <- rbind(data.frame(d = dd, w = 1 / (1 + u^2), f = "fisher"),
+             data.frame(d = dd, w = 2^(-u), f = "exponential"),
+             data.frame(d = dd, w = pmax(0, 1 - 0.5 * u), f = "linear"))
+ggplot2::ggplot(dec, ggplot2::aes(d, w, colour = f)) +
+  ggplot2::geom_line(linewidth = 1) +
+  ggplot2::geom_vline(xintercept = c(500, 1500), linetype = "dotted") +
+  ggplot2::annotate("text", x = c(500, 1500), y = 0.05, hjust = -0.1, size = 3,
+                    label = c("b1", "b1 + b2")) +
+  ggplot2::labs(x = "distance (m)", y = "clarity", colour = "decay") +
+  ggplot2::theme_minimal() + ggplot2::theme(legend.position = "bottom")
+```
+
+The default, `"fisher"`, is the function proposed by Fisher (1994). The
+`"exponential"` and `"linear"` forms **are not taken from the literature**:
+they are offered so that one can check whether a conclusion depends on the
+*shape* of the decay, while keeping `b1` and `b2` with the same meaning. If a
+result holds under all three, it does not hinge on that choice.
+
+```{r}
+fz1 <- sl_fuzzy(surf, obs, b1 = 100, b2 = 150)
+fz1
+plot(fz1)
+```
+
+## A target size-sensitive fuzzy viewshed (Ogburn 2006)
+
+Fisher's parameters describe the general clarity of a view, whatever is looked
+at. But a 10 m tower remains recognisable much further away than a 1 m stone.
+Ogburn (2006) made the decay depend on the object, through the *visual angle*
+it occupies in the field of view, which shrinks as distance grows. A person
+with normal (20/20) eyesight can just recognise an object that subtends 1
+arc-minute (1/60 of a degree). An object of width *s* subtends 1 arc-minute at
+a distance of s / (2 tan(0.5 arc-minute)), that is about 3,440 times its
+width (Ogburn 2006, p. 410, Table 1). Ogburn's rule is:
+
+* full clarity up to `b1` = 1 km, following Fisher (the foreground, where
+  atmospheric extinction is negligible);
+* `b2` = the distance from `b1` to the point where the object subtends 1
+  arc-minute, so `b2` = 3,440 s - `b1`;
+* Fisher's decay with a factor 2 in the denominator,
+  1 / (1 + 2 ((d - b1) / b2)^2), so that at the 1 arc-minute distance clarity is
+  1/3 rather than 0.5. Ogburn's reasoning: an object at the very limit of
+  recognition, under ideal conditions, should not be rated as half visible.
+  As a check, the 30 arc-second distance (the extreme of recognition acuity)
+  then receives a clarity of about 0.1.
+
+```{r}
+# distance (m) at which objects of different widths subtend 1 arc-minute
+s <- c(1, 2, 5, 10, 20)
+data.frame(width_m = s, one_arcmin_m = round(s / (2 * tan(pi / (180 * 60) / 2))))
+```
+
+The values match Ogburn's Table 1 (3,440, 6,880, 17,200 and 34,400 m for 1, 2,
+5 and 10 m). In `sl_fuzzy()`, give `size` instead of `b2`: Ogburn's rule and
+decay are then used. Ogburn's *s* is the object's width (the side facing the
+viewer); sightlines also need its height, so unless `tgt_h` is given the
+target height is set to `size`, assuming an object about as tall as it is
+wide, like Ogburn's Inca storehouses (about 4 x 4.5 m, 4-5 m high). Here:
+standing at the first spring, how clearly would a person see a 3 m monument,
+wherever on the island it stood?
+
+```{r}
+malta15 <- sl_surface(sl_malta_dtm(), max_dist = 15000, algorithm = "r2")
+mon <- sl_fuzzy(malta15, springs[1, ], size = 3)
+mon
+plot(mon)
+```
+
+The `acuity` argument (default 1 arc-minute) changes the visual angle; Ogburn
+also shows curves for 2 and 3 arc-minutes, which describe an object occupying
+a larger part of the field of view and make clarity drop sooner. The result
+depends directly on this choice, which should be stated. To reproduce the
+FuzzyViewshed toolbox for ArcGIS (Alberti 2017), which applies Ogburn's `b1`
+and `b2` with Fisher's original decay (clarity 0.5, not 1/3, at the 1
+arc-minute distance), use `decay = "fisher"` together with `size`.
+
+## Several observers: best view or overall attention
+
+With several observers, each cell has one clarity value per observer, and
+these must be combined. There are two defensible ways, answering different
+questions:
+
+* **`combine = "max"`** (default): each cell takes the clarity of the *best*
+  view that any observer has of it. In fuzzy-set theory this is the standard
+  union of fuzzy sets (Zadeh 1965), so the result is still a fuzzy viewshed,
+  between 0 and 1. Question: "how clearly can this place be seen from at
+  least one spring?"
+* **`combine = "sum"`**: the clarities are added up. This **is not a
+  fuzzy-set operation**: it extends Wheatley's cumulative viewshed by counting
+  each sightline in proportion to its clarity, instead of as 1. The result
+  reads as an "equivalent number of observers seeing the place at close
+  range": a value of 2.5 could be two springs nearby plus one far away.
+  Question: "how much visual attention does this place receive overall?"
+
+```{r}
+fz_max <- sl_fuzzy(malta, springs, b1 = 500, b2 = 1000, combine = "max")
+fz_sum <- sl_fuzzy(malta, springs, b1 = 500, b2 = 1000, combine = "sum")
+plot(fz_max)
+plot(fz_sum)
+```
+
+## Testing a fuzzy viewshed
+
+`sl_test()` accepts fuzzy viewsheds as well. Self-visibility is removed as
+for counts: with `"sum"`, each spring's clarity of its own cell (practically 1)
+is subtracted; with `"max"`, the best clarity of each spring is recomputed
+from the *other* springs only, with exact sightlines, since a maximum cannot
+be "un-combined".
+
+```{r}
+set.seed(123)
+tst_fz <- sl_test(fz_max, nsim = 199)
+tst_fz
+```
+
+`r sprintf("The best clarity with which each spring is seen by another spring averages %.2f, against %.2f for random sets (p = %.3f).", tst_fz$statistic, mean(tst_fz$null), tst_fz$p.value)`
+Compare this with the count-based test of section 6. The two tests do not
+ask the same question: the count rewards being seen by *many* springs at any
+distance, while the best clarity rewards being seen *well* by *at least one*
+spring, which in practice means being seen by a nearby spring. Springs tend
+to occur in clusters (along particular geological contacts), so a nearby
+spring is more likely for a spring than for a random location. Part of what
+this test detects may therefore be spatial clustering rather than any visual
+relationship. A fairer test would draw the random locations from a background
+that reproduces the clustering (for instance, land close to the geological
+contacts where springs occur), which is exactly what the `background` argument
+is for.
+
+## Pitfalls
+
+* `b1` and `b2` drive the result, and there is rarely a single right value.
+  State them, justify them (for instance from the size of the object), and
+  try a plausible range.
+* Summed clarity has no upper limit of 1; do not read it as a probability or a
+  degree of membership.
+
+# 8. Visibility along routes
+
+## Rationale
+
+People experience landscapes while moving through them. Two questions follow
+naturally for any route, for instance a least-cost path computed with
+movecost: what does a traveller see along the way, and from where is the
+traveller seen (and therefore controlled, or protected)?
+
+## Mechanics
+
+`sl_path()` places *stations* along each route every `spacing` map units, then:
+
+1. **what is seen from the route**: it computes a cumulative viewshed from all
+   stations; the layer `seen` is the proportion of the route from which each
+   cell is visible (1 = visible all along the way);
+2. **from where the route is seen** (with `from`): for every station and every
+   `from` location, it checks one sightline, with the traveller as target
+   (`walker_h`) and the `from` location as observer (`from_h`). The result is
+   the exposure of every stretch of the route.
+
+The results of movecost (version 3.0 or later) are read directly: the DTM of a
+movecost surface, and its least-cost paths, ranked paths or networks.
+
+```{r, eval = has_mc}
+mcs <- movecost::mc_surface(movecost::mc_volc(), funct = "t")
+lcp <- movecost::mc_paths(mcs, origin = movecost::mc_volc_loc(),
+                          destin = movecost::mc_destin_loc()[1:2, ])
+surf_mc <- sl_surface(mcs)                   # the same terrain as movecost
+watch <- movecost::mc_destin_loc()[5:6, ]    # two viewpoints
+vp <- sl_path(surf_mc, lcp, from = watch)
+vp$summary
+plot(vp, path = 1)
+plot(vp, path = 1, exposure = "count")   # how many viewpoints see each stretch
+plot(vp, type = "profile")
+```
+
+## Reading the result
+
+The map shows the share of the first route from which each cell is visible:
+darker places stay in view for longer during the walk. Stations are coloured
+by whether a viewpoint (black triangles) sees the traveller. With
+`exposure = "count"`, the route is coloured by how many viewpoints see the
+walker, and each viewpoint is sized by how much of the route it overlooks;
+`vp$exposure` records exactly which viewpoint sees which station. The profile reads like a timeline of the journey: flat stretches at
+zero are hidden from both viewpoints, steps up mark where the traveller comes
+into view.
+
+## Pitfalls
+
+* **Spacing**: each station costs one viewshed. Stations closer than one cell
+  add nothing (they stand on the same DTM cell), while stations far apart may
+  miss a brief wide view, for instance along a ridge crest. The default, twice
+  the cell size (20 m on this 10 m DTM, 80 m on the 40 m Malta DTM), is a
+  compromise; for final results, rerun with a smaller spacing and check that
+  the conclusions hold.
+* **Asymmetry**: looking out (eyes at 1.6 m, ground as target) is not the
+  reverse of being seen (viewer's eyes at 1.6 m, traveller 1.6 m tall).
+
+## Visibility within a walking catchment
+
+A movecost accumulated cost surface, with a cost limit, defines an area that
+can be reached within a given time. `sl_points_in()` fills it with
+observers:
+
+```{r, eval = has_mc}
+acc <- movecost::mc_accum(mcs, origin = movecost::mc_volc_loc(), time = "m")
+obs5 <- sl_points_in(surf_mc, area = acc, limit = 5, spacing = 40)
+cv5 <- sl_cumulative(surf_mc, obs5, algorithm = "r2")
+plot(cv5, layer = "proportion", show_observers = FALSE)
+```
+
+The map shows what can be seen from within a 5-minute walk of the origin, and
+from how much of that area.
+
+# 9. Intervisibility networks
+
+## Rationale
+
+Signalling systems, territorial markers and ritual landscapes are often
+studied as networks: which sites could see which? Network measures then tell
+which sites were central, isolated or bridging.
+
+## Mechanics
+
+`sl_network()` checks one sightline for every ordered pair of sites. With
+different observer and target heights, A seeing B does not imply B seeing A, so
+the network is **directed**; reciprocal sightlines are flagged as `mutual`. The
+result is an igraph graph, ready for network analysis, plus the sightlines as
+lines for mapping.
+
+```{r, eval = has_mc}
+net <- movecost::mc_network(mcs, nodes = movecost::mc_destin_loc())
+set.seed(42)                             # for the permutation test
+sn <- sl_network(surf_mc, net, obs_h = 1.6, tgt_h = 1.6)
+sn
+plot(sn)
+igraph::degree(sn$graph, mode = "in")   # how many sites see each site
+```
+
+## Movement and visibility together
+
+When the sites come from a movecost network, its matrix of movement costs is
+attached to every sightline, and the function asks: are intervisible sites
+closer to one another, in walking terms, than the others? The difference in
+mean cost is compared with the values obtained by shuffling the site labels
+many times (a permutation test, as in a Mantel test). Shuffling whole sites,
+rather than individual pairs, respects the fact that pairs sharing a site are
+not independent.
+
+# 10. Probable viewsheds: how robust is a viewshed to DTM error?
+
+## Rationale
+
+Every DTM contains error: a stated vertical accuracy of 1 m means that real
+elevations differ from the DTM by about a metre here and there. Near the
+observer, or along a critical ridge, an error of this size can switch large
+areas between visible and hidden. A **probable viewshed** (Fisher 1992, 1994)
+measures how robust a viewshed is to such error.
+
+A note on terms: Fisher's 1992 paper called these "fuzzy viewsheds"; in his
+1994 chapter he separated the *probable* viewshed (uncertainty due to data
+error, this section) from the *fuzzy* viewshed (vagueness due to distance,
+section 7). sightlines follows the later, clearer terminology.
+
+## Mechanics
+
+1. Create a plausible version of the terrain: the DTM plus random error with
+   the stated RMSE. With `range > 0`, the error is spatially correlated, as
+   real DTM errors are: `range` is the distance at which the correlation
+   between the errors of two places falls to 0.5 (it is practically 0 at three
+   times that distance).
+2. Compute the viewshed on this version.
+3. Repeat `nsim` times. The probability of visibility of a cell is the share of
+   simulations in which it is visible.
+
+```{r}
+set.seed(1)
+pv <- sl_probable(surf, obs, rmse = 1, range = 30, nsim = 30, algorithm = "r2")
+pv$summary
+plot(pv)
+```
+
+## Reading the result
+
+Cells close to 1 are visible whatever the plausible error; cells around 0.5
+are a coin toss. The summary compares areas at different probability levels
+with the ordinary (deterministic) viewshed, and reports the share of the
+deterministic viewshed whose probability is below 0.5. Where that share is
+large, conclusions resting on the exact edges of the viewshed are fragile.
+
+## Pitfalls
+
+* Independent errors (`range = 0`) create unrealistic small-scale roughness
+  and usually exaggerate uncertainty; a range of a few cells is more
+  realistic, but the true value is rarely known. Trying two or three values is
+  a sensible sensitivity analysis.
+* With 30 simulations, a probability near 0.5 has a standard error of about
+  0.09 (a 95% margin of about 0.18 either side); use more simulations, for
+  instance 200 or more, for final results.
+
+# 11. Choices, assumptions and departures from the literature
+
+For transparency, these are the points where sightlines makes a modelling
+choice that other software may make differently, or departs from the
+published methods it builds on.
+
+| Topic | What sightlines does | Why |
+|---|---|---|
+| Terrain between cells | Continuous surface (bilinear interpolation between cell centres) | Avoids the "staircase" of block terrain; the main source of differences with other software (section 4) |
+| Significance of cumulative viewsheds | Monte Carlo test, not Wheatley's (1995) Kolmogorov-Smirnov test | Counts have many ties; simulation makes the null hypothesis and its background explicit (section 6) |
+| Self-visibility in tests | Removed from targets; observer cells removed from the background | An observer seeing its own cell says nothing about intervisibility |
+| Fuzzy decay forms | Fisher's (1994) and Ogburn's (2006) functions; exponential and linear forms added | The added forms are not from the literature: they serve as a sensitivity check on the shape of the decay (section 7) |
+| Target size-sensitive fuzzy viewshed | Ogburn's (2006) rule: `b1` = 1 km, `b2` from the 1 arc-minute distance, decay with Ogburn's factor 2; exact trigonometric multiplier (3,437.7) instead of Ogburn's rounded 3,440; visual angle adjustable | Follows Ogburn (2006, p. 410); the rounding difference is below 0.1 percent. Fisher's decay with Ogburn's parameters (as in Alberti 2017) remains available (section 7) |
+| Angle output | A measure proposed in this package: the vertical angle between target and local horizon ray | Analogous to Fisher's (1996) local offset, expressed as an angle; not independent of distance (section 3) |
+| Offset output | Extra height needed to become visible (0 if visible), as the ArcGIS "above ground level" output | Equals Fisher's (1996) local offset for hidden cells; Fisher's signed offset for visible cells is not provided |
+| Ground elevation of observers and targets | Interpolated at the exact coordinates, like the terrain along sightlines | Keeps the terrain model consistent, so that an observer's eye is never below the interpolated ground on a slope |
+| Combining fuzzy viewsheds | "max" (fuzzy union, Zadeh 1965) by default; "sum" as an option | "sum" is not a fuzzy-set operation but a clarity-weighted version of Wheatley's cumulative viewshed (section 7) |
+| Movement cost and intervisibility | Permutation of site labels (Mantel-type) | Pairs sharing a site are not independent, so ordinary two-sample tests would overstate significance (section 9) |
+| DTM error | Normal errors, mean 0 and SD = RMSE, as Fisher (1992); spatial correlation set by a distance (`range`, where correlation falls to 0.5) rather than by Moran's I as in Fisher (1992), with the resulting Moran's I reported | A distance is easier to relate to the DTM; reporting Moran's I keeps results comparable with Fisher's; real errors may be biased or depend on slope (section 10) |
+
+## Checklist for reporting a visibility analysis
+
+1. DTM source, resolution and vertical accuracy; bare earth (DTM) or surface
+   (DSM); assumptions about vegetation.
+2. Observer and target heights, and why.
+3. Maximum distance, curvature and refraction coefficient; for fuzzy
+   viewsheds, the decay function, `b1`, `b2` and how observers are combined.
+4. Engine (`r3`, `r2`, `terra`) and package version.
+5. For tests: the statistic, the background area and the number of
+   simulations.
+6. Edge effects, and any sensitivity analysis (heights, decay parameters, DTM
+   error).
+
+# References
+
+Alberti, G. (2017). Fuzzy Viewshed ArcGIS toolbox.
+https://github.com/gianmarcoalberti/FuzzyViewshed
+
+Fisher, P. F. (1992). First experiments in viewshed uncertainty: simulating
+fuzzy viewsheds. *Photogrammetric Engineering and Remote Sensing* 58(3),
+345-352.
+
+Fisher, P. F. (1993). Algorithm and implementation uncertainty in viewshed
+analysis. *International Journal of Geographical Information Systems* 7(4),
+331-347.
+
+Fisher, P. F. (1994). Probable and fuzzy models of the viewshed operation. In
+Worboys, M. F. (ed.), *Innovations in GIS*. London: Taylor and Francis,
+161-175.
+
+Fisher, P. F. (1996). Extending the applicability of viewsheds in landscape
+planning. *Photogrammetric Engineering and Remote Sensing* 62(11), 1297-1302.
+
+Franklin, W. R. and Ray, C. (1994). Higher isn't necessarily better:
+visibility algorithms and experiments. In Waugh, T. C. and Healey, R. G.
+(eds), *Advances in GIS Research: Sixth International Symposium on Spatial
+Data Handling*. London: Taylor and Francis, 751-770.
+
+Lake, M. W. and Woodman, P. E. (2003). Visibility studies in archaeology: a
+review and case study. *Environment and Planning B* 30(5), 689-707.
+
+Ogburn, D. E. (2006). Assessing the level of visibility of cultural objects in
+past landscapes. *Journal of Archaeological Science* 33(3), 405-413.
+
+Wheatley, D. (1995). Cumulative viewshed analysis: a GIS-based method for
+investigating intervisibility, and its archaeological application. In Lock,
+G. and Stancic, Z. (eds), *Archaeology and Geographical Information Systems*.
+London: Taylor and Francis, 171-186.
+
+Zadeh, L. A. (1965). Fuzzy sets. *Information and Control* 8(3), 338-353.
